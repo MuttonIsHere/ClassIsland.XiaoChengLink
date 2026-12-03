@@ -85,8 +85,12 @@ public sealed class XiaoChengLinkPlugin : PluginBase
             // 7) 后台监控服务（随 IHost.StartAsync 启动；内部全部 try/catch）
             services.AddHostedService<WindowTextMonitor>();
 
-            // 7.0) 考试模式全局免打扰：考试状态 + 高优先级提醒消费者
-            services.AddSingleton<ExamModeState>();
+            // 7.0) 考试状态：事件驱动读 ExamClock（考试静默 / 考试提醒共用）
+            services.AddSingleton<ExamClockReader>();
+            services.AddSingleton<ExamStateService>();
+            services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<ExamStateService>());
+
+            // 7.1) 考试模式全局免打扰：高优先级提醒消费者（先于其它消费者拿到提醒）
             services.AddSingleton<ExamDndConsumer>();
             services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<ExamDndConsumer>());
             services.AddHostedService<ExamMonitor>();

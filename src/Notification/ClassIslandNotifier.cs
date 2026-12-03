@@ -27,16 +27,26 @@ public sealed class ClassIslandNotifier
 
     private readonly XiaoChengNotificationProvider _provider;
     private readonly MonitorOptions _options;
+    private readonly ExamStateService _examState;
 
-    public ClassIslandNotifier(XiaoChengNotificationProvider provider, MonitorOptions options)
+    public ClassIslandNotifier(
+        XiaoChengNotificationProvider provider,
+        MonitorOptions options,
+        ExamStateService examState)
     {
         _provider = provider;
         _options = options;
+        _examState = examState;
     }
 
     /// <summary>同步发送：正文 overlayText，遮罩（标题）maskText 为空时用默认标题。</summary>
-    public bool Send(string overlayText, string? maskText = null, string? colorHex = null)
+    public bool Send(string overlayText, string? maskText = null, string? colorHex = null, bool bypassExamDnd = false)
     {
+        if (ShouldSuppressByExam(overlayText, maskText, bypassExamDnd))
+        {
+            return false;
+        }
+
         try
         {
             _provider.Notify(
@@ -44,7 +54,8 @@ public sealed class ClassIslandNotifier
                 overlayText,
                 _options.MaskDurationSeconds,
                 _options.NotificationDurationSeconds,
-                colorHex);
+                colorHex,
+                bypassExamDnd);
             return true;
         }
         catch (Exception ex)
@@ -55,9 +66,19 @@ public sealed class ClassIslandNotifier
     }
 
     /// <summary>异步发送，带超时与异常兜底；失败/超时返回 false。</summary>
-    public async Task<bool> SendAsync(string overlayText, string? maskText = null, CancellationToken cancellationToken = default, string? colorHex = null)
+    public async Task<bool> SendAsync(
+        string overlayText,
+        string? maskText = null,
+        CancellationToken cancellationToken = default,
+        string? colorHex = null,
+        bool bypassExamDnd = false)
     {
         if (cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        if (ShouldSuppressByExam(overlayText, maskText, bypassExamDnd))
         {
             return false;
         }
@@ -69,7 +90,8 @@ public sealed class ClassIslandNotifier
                 overlayText,
                 _options.MaskDurationSeconds,
                 _options.NotificationDurationSeconds,
-                colorHex);
+                colorHex,
+                bypassExamDnd);
 
             var completed = await Task.WhenAny(sendTask, Task.Delay(SendTimeout, cancellationToken)).ConfigureAwait(false);
             if (completed != sendTask)
@@ -90,6 +112,44 @@ public sealed class ClassIslandNotifier
             PluginLog.Error("发送 ClassIsland 提醒失败（异步）", ex);
             return false;
         }
+    }
+
+    private bool ShouldSuppressByExam(string overlayText, string? maskText, bool bypassExamDnd)
+    {
+        if (bypassExamDnd)
+        {
+            return false;
+        }
+
+        try
+        {
+            // 强制查库（跳过缓存）：考试中直接 return，连 NotificationRequest 都不创建。
+            var snapshot = _examState.EnsureFresh(TimeSpan.Zero, force: true);
+            if (!snapshot.Active)
+            {
+                return false;
+            }
+
+            PluginLog.Info(
+                $"[考试静默] 本插件提醒已抑制（考试中，科目={snapshot.Course}）：" +
+                $"{(string.IsNullOrWhiteSpace(maskText) ? DefaultMaskText : maskText)} / {Shorten(overlayText)}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            // 查库异常时沿用最后一次已知状态，宁可静默也不在考试中弹窗。
+            var active = _examState.IsActive;
+            PluginLog.Warn(
+                "[考试静默] 发送前查库失败（" + ex.GetType().Name + "），" +
+                (active ? "沿用「考试中」并抑制" : "沿用「未考试」并放行"));
+            return active;
+        }
+    }
+
+    private static string Shorten(string text)
+    {
+        var oneLine = text.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return oneLine.Length <= 80 ? oneLine : oneLine.Substring(0, 80) + "…";
     }
 
     private static string ResolveMaskText(string? maskText)

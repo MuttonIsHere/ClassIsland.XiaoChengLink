@@ -1,14 +1,13 @@
-﻿// ─── ExamMonitor —— 考试模式提醒（极简版，无 UI/设置）───────────────
-// 轮询 32 位 PowerShell 读 ExamClock 表；开始 / 剩余15分 / 剩余5分 / 结束各提醒一次。
-// 去重键：ExamGuid + 阶段；内存 HashSet，重启后可能重发一次（可接受）。
+﻿// ─── ExamMonitor —— 考试模式提醒（开始 / 15 分钟 / 5 分钟 / 结束）────────────
+// v2.1.2 重构：
+//   · 不再自己每 20 秒读库；状态由 ExamStateService 统一维护（事件驱动 + 兜底）；
+//   · 本服务每 5 秒用「最新快照」评估阶段提醒，避免重复读库；
+//   · 考试结束后 ExamClock 行可能被立即删除：保留活跃考试的结束时间，
+//     行消失后仍能在 10 分钟窗口内补发「考试结束」；
+//   · 所有提醒都带 bypassExamDnd=true —— 考试静默不能把自己插的考试提醒也吞掉。
 
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
-using System.Globalization;
-using System.IO;
-using System.Text;
-using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Hosting;
@@ -19,103 +18,156 @@ namespace XiaoChengLink.Monitoring;
 
 public sealed class ExamMonitor : BackgroundService
 {
-    private const string ScriptFileName = "read-examclock.ps1";
-    private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(20);
-    private static readonly TimeSpan ProcessTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan EvaluateInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan SnapshotMaxAge = TimeSpan.FromSeconds(15);
 
-    private readonly MonitorOptions _options;
+    private readonly ExamStateService _state;
     private readonly ClassIslandNotifier _notifier;
-    private readonly ExamModeState _examState;
+    private readonly MonitorOptions _options;
     private readonly HashSet<string> _sent = new(StringComparer.OrdinalIgnoreCase);
-    private DateTime _lastExamStateLogUtc = DateTime.MinValue;
+    private readonly Dictionary<string, (DateTime End, string Course)> _activeRows = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _gate = new();
+    private bool _gateSelfTestDone;
 
-    public ExamMonitor(MonitorOptions options, ClassIslandNotifier notifier, ExamModeState examState)
+    public ExamMonitor(ExamStateService state, ClassIslandNotifier notifier, MonitorOptions options)
     {
-        _options = options;
+        _state = state;
         _notifier = notifier;
-        _examState = examState;
+        _options = options;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        PluginLog.Info("考试监控启动：轮询=20s");
+        PluginLog.Info("考试监控启动：状态源=ExamClock 事件驱动，阶段评估=5s");
+
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                var rows = ReadExamClocks();
-                if (rows is not null)
+                var snapshot = _state.EnsureFresh(SnapshotMaxAge);
+                if (snapshot.Success)
                 {
-                    Evaluate(rows, GetNow());
+                    Evaluate(snapshot, GetNow());
+                }
+
+                // 自检：验证「本插件普通消息」在发送前就被考试静默拦住（不是靠消费者兜底）。
+                if (_options.ExamDndSelfTest && !_gateSelfTestDone)
+                {
+                    _gateSelfTestDone = true;
+                    _ = RunGateSelfTestAsync();
                 }
             }
             catch (Exception ex)
             {
-                PluginLog.Debug("考试监控轮询失败（已忽略）：" + ex.Message);
+                PluginLog.Debug("考试监控评估失败（已忽略）：" + ex.Message);
             }
 
-            try { await Task.Delay(PollInterval, stoppingToken).ConfigureAwait(false); }
-            catch (OperationCanceledException) { break; }
+            try
+            {
+                await Task.Delay(EvaluateInterval, stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
         }
     }
 
-    private void Evaluate(List<ExamRow> rows, DateTime now)
+    private void Evaluate(ExamSnapshot snapshot, DateTime now)
     {
-        var anyActive = false;
-        var activeCourse = string.Empty;
+        var seenActive = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var row in rows)
+        foreach (var row in snapshot.Rows)
         {
             var id = string.IsNullOrWhiteSpace(row.ExamGuid) ? row.Id : row.ExamGuid;
-            if (string.IsNullOrWhiteSpace(id)) continue;
-
-            var begin = ParseExamTime(row.Begin, row.ExamDate);
-            var end = ParseExamTime(row.End, row.ExamDate);
-            if (begin is null || end is null) continue;
-            // 跨天：EndTime 只有时间（如 23:50 → 00:10），End 要算到第二天。
-            if (end.Value <= begin.Value) end = end.Value.AddDays(1);
-            if (end.Value <= begin.Value) continue;
+            if (string.IsNullOrWhiteSpace(id) || !row.TimesValid)
+            {
+                continue;
+            }
 
             var course = string.IsNullOrWhiteSpace(row.Course) ? "未知科目" : row.Course.Trim();
 
-            if (now >= begin.Value && now < end.Value)
+            if (now >= row.BeginTime && now < row.EndTime)
             {
-                anyActive = true;
-                if (string.IsNullOrEmpty(activeCourse)) activeCourse = course;
+                seenActive.Add(id);
+                lock (_gate)
+                {
+                    _activeRows[id] = (row.EndTime, course);
+                }
+
+                if (SendOnce(id + ":start"))
+                {
+                    Notify($"考试已开始，科目：{course}", "#EF4444");
+                }
             }
 
-            // 开始：只对正在进行的考试发；启动时若已在考试中也会补一次（去重保护）
-            if (now >= begin.Value && now < end.Value && SendOnce(id + ":start"))
-            {
-                Notify($"考试已开始，科目：{course}", "#EF4444");
-            }
-
-            // 剩余 15 分（错过 15 分窗口就不补发 15 分，避免启动时连弹）
-            if (now >= end.Value - TimeSpan.FromMinutes(15) && now < end.Value - TimeSpan.FromMinutes(5) && SendOnce(id + ":15"))
+            // 剩余 15 分：窗口 [end-15, end-5)，错过就不补，避免启动时连弹。
+            if (now >= row.EndTime - TimeSpan.FromMinutes(15) &&
+                now < row.EndTime - TimeSpan.FromMinutes(5) &&
+                SendOnce(id + ":15"))
             {
                 Notify("离考试结束还有15分钟，请注意掌控时间。", "#F59E0B");
             }
 
-            // 剩余 5 分
-            if (now >= end.Value - TimeSpan.FromMinutes(5) && now < end.Value && SendOnce(id + ":5"))
+            if (now >= row.EndTime - TimeSpan.FromMinutes(5) &&
+                now < row.EndTime &&
+                SendOnce(id + ":5"))
             {
                 Notify($"距离 {course} 科目结束还有 5 分钟，请检查答题卡", "#F59E0B");
             }
 
-            // 结束：只处理刚结束 10 分钟内的，避免启动时对历史考试补弹
-            if (now >= end.Value && now - end.Value <= TimeSpan.FromMinutes(10) && SendOnce(id + ":end"))
+            // 行还在时，正常按结束时间发送。
+            if (now >= row.EndTime &&
+                now - row.EndTime <= TimeSpan.FromMinutes(10) &&
+                SendOnce(id + ":end"))
             {
                 Notify("考试结束，请立即停笔！", "#10B981");
             }
         }
 
-        // 更新考试模式状态（供考试静默消费者读取）
-        _examState.Update(anyActive, activeCourse);
-        if (anyActive && (DateTime.UtcNow - _lastExamStateLogUtc).TotalSeconds >= 60)
+        // 行已被删除（小橙看班考试结束后清表）：按最后一次活跃快照补发结束提醒。
+        List<string>? disappeared = null;
+        lock (_gate)
         {
-            _lastExamStateLogUtc = DateTime.UtcNow;
-            PluginLog.Info($"[调课中枢] 考试进行中：{activeCourse}（提醒静默{(anyActive ? "生效" : "未生效")}）");
+            foreach (var pair in _activeRows)
+            {
+                if (seenActive.Contains(pair.Key))
+                {
+                    continue;
+                }
+
+                if (now >= pair.Value.End && now - pair.Value.End <= TimeSpan.FromMinutes(10))
+                {
+                    (disappeared ??= new List<string>()).Add(pair.Key);
+                }
+                else if (now - pair.Value.End > TimeSpan.FromMinutes(10))
+                {
+                    (disappeared ??= new List<string>()).Add(pair.Key);
+                }
+            }
+        }
+
+        if (disappeared is not null)
+        {
+            foreach (var id in disappeared)
+            {
+                (DateTime End, string Course) info;
+                lock (_gate)
+                {
+                    if (!_activeRows.TryGetValue(id, out info))
+                    {
+                        continue;
+                    }
+
+                    _activeRows.Remove(id);
+                }
+
+                if (now >= info.End && now - info.End <= TimeSpan.FromMinutes(10) && SendOnce(id + ":end"))
+                {
+                    PluginLog.Info("考试结束（ExamClock 行已清理，按最后快照补发提醒）");
+                    Notify("考试结束，请立即停笔！", "#10B981");
+                }
+            }
         }
     }
 
@@ -130,198 +182,22 @@ public sealed class ExamMonitor : BackgroundService
     private void Notify(string text, string color)
     {
         PluginLog.Info("考试提醒：" + text);
-        _ = _notifier.SendAsync(text, "考试模式", CancellationToken.None, color);
+        // bypassExamDnd=true：考试提醒本身必须能穿过考试静默。
+        _ = _notifier.SendAsync(text, "考试模式", CancellationToken.None, color, bypassExamDnd: true);
     }
 
-    private List<ExamRow>? ReadExamClocks()
+    private async Task RunGateSelfTestAsync()
     {
-        var script = FindScript();
-        if (script is null) return null;
-
-        var db = ResolveDatabasePath();
-        if (db is null) return null;
-
-        var copy = CopyDatabase(db);
-        if (copy is null) return null;
-
-        try
-        {
-            var ps = ResolvePowerShell();
-            if (ps is null) return null;
-            using var p = new Process
-            {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = ps,
-                    Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{script}\" -DbPath \"{copy}\"",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                },
-            };
-            p.Start();
-            var stdout = p.StandardOutput.ReadToEndAsync();
-            var stderr = p.StandardError.ReadToEndAsync();
-            if (!p.WaitForExit((int)ProcessTimeout.TotalMilliseconds))
-            {
-                try { p.Kill(); } catch { }
-                return null;
-            }
-
-            var json = Safe(stdout);
-            if (string.IsNullOrWhiteSpace(json)) return null;
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-            if (!root.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True) return null;
-            if (!root.TryGetProperty("rows", out var rows) || rows.ValueKind != JsonValueKind.Array) return null;
-
-            var result = new List<ExamRow>();
-            foreach (var item in rows.EnumerateArray())
-            {
-                result.Add(new ExamRow
-                {
-                    Id = Get(item, "ID"),
-                    ExamGuid = Get(item, "ExamGuid"),
-                    ExamDate = ParseDate(Get(item, "ExamDate")),
-                    Begin = Get(item, "BeginTime"),
-                    End = Get(item, "EndTime"),
-                    Course = Get(item, "Course"),
-                });
-            }
-            return result;
-        }
-        catch (Exception ex)
-        {
-            PluginLog.Debug("读取 ExamClock 失败（已忽略）：" + ex.Message);
-            return null;
-        }
-        finally
-        {
-            try { File.Delete(copy); } catch { }
-        }
+        await Task.Delay(TimeSpan.FromSeconds(12));
+        var sent = await _notifier
+            .SendAsync("自检·普通消息（应被抑制）", "考试模式", CancellationToken.None)
+            .ConfigureAwait(false);
+        PluginLog.Info($"[考试自检] 普通消息发送结果={sent}（False=已在发送前被考试静默抑制）");
     }
 
-    private static string Get(JsonElement o, string name)
-    {
-        return o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
-    }
-
-    private static DateTime ParseDate(string s)
-    {
-        return DateTime.TryParse(s, out var d) ? d : DateTime.MinValue;
-    }
-
-    private static DateTime GetNow()
-    {
-        // 测试钩子：可用 XIAOCHENG_EXAM_NOW=yyyy-MM-dd HH:mm:ss 模拟时间验证 15/5/结束提醒。
-        var v = Environment.GetEnvironmentVariable("XIAOCHENG_EXAM_NOW");
-        return DateTime.TryParse(v, out var d) ? d : DateTime.Now;
-    }
-
-    private static DateTime? ParseExamTime(string? value, DateTime examDate)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return null;
-        var s = value.Trim();
-
-        if (DateTime.TryParse(s, out var dt))
-        {
-            // 带日期的绝对时间（如 2026-11-11 09:00:00）直接用
-            if (dt.Date != DateTime.Today || s.Contains('-') || s.Contains('/')) return dt;
-        }
-
-        if (DateTime.TryParseExact(s, new[] { "HH:mm", "H:mm", "HH:mm:ss", "H:mm:ss" },
-                CultureInfo.InvariantCulture, DateTimeStyles.None, out var tod))
-        {
-            var date = examDate != DateTime.MinValue ? examDate.Date : DateTime.Today;
-            return date.Add(tod.TimeOfDay);
-        }
-
-        return DateTime.TryParse(s, out var fallback) ? fallback : null;
-    }
-
-    private static string? FindScript()
-    {
-        var dirs = new List<string>();
-        try { dirs.Add(Path.GetDirectoryName(typeof(ExamMonitor).Assembly.Location) ?? ""); } catch { }
-        if (!string.IsNullOrWhiteSpace(PluginPaths.PluginFolder)) dirs.Add(PluginPaths.PluginFolder!);
-        if (!string.IsNullOrWhiteSpace(PluginPaths.PluginConfigFolder)) dirs.Add(PluginPaths.PluginConfigFolder!);
-        foreach (var d in dirs)
-        {
-            if (string.IsNullOrWhiteSpace(d)) continue;
-            var p = Path.Combine(d, ScriptFileName);
-            if (File.Exists(p)) return p;
-        }
-        return null;
-    }
-
-    private string? ResolveDatabasePath()
-    {
-        var configured = _options.MessageDatabasePath;
-        if (!string.IsNullOrWhiteSpace(configured))
-        {
-            var p = Environment.ExpandEnvironmentVariables(configured.Trim());
-            return File.Exists(p) ? p : null;
-        }
-
-        foreach (var proc in Process.GetProcessesByName("inArt_PC"))
-        {
-            try
-            {
-                var exe = proc.MainModule?.FileName;
-                var dir = string.IsNullOrWhiteSpace(exe) ? null : Path.GetDirectoryName(exe);
-                if (dir is null) continue;
-                foreach (var p in new[] { Path.Combine(dir, "Data.idb"), Path.Combine(dir, "Data", "Data.idb") })
-                {
-                    if (File.Exists(p)) return p;
-                }
-            }
-            catch { }
-            finally { proc.Dispose(); }
-        }
-        return null;
-    }
-
-    private static string? CopyDatabase(string source)
-    {
-        try
-        {
-            var target = Path.Combine(Path.GetTempPath(), "XiaoChengLink", "exam-" + Guid.NewGuid().ToString("N") + ".idb");
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            using var s = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var d = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            s.CopyTo(d);
-            return target;
-        }
-        catch { return null; }
-    }
-
-    private static string? ResolvePowerShell()
-    {
-        var win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-        foreach (var p in new[]
-        {
-            Path.Combine(win, "SysWOW64", "WindowsPowerShell", "v1.0", "powershell.exe"),
-            Path.Combine(win, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-        })
-        {
-            if (File.Exists(p)) return p;
-        }
-        return null;
-    }
-
-    private static string? Safe(Task<string> t)
-    {
-        try { return t.Result; } catch { return null; }
-    }
-
-    private sealed class ExamRow
-    {
-        public string Id = "";
-        public string ExamGuid = "";
-        public DateTime ExamDate;
-        public string Begin = "";
-        public string End = "";
-        public string Course = "";
+    private static DateTime GetNow()    {
+        // 测试钩子：XIAOCHENG_EXAM_NOW=yyyy-MM-dd HH:mm:ss
+        var value = Environment.GetEnvironmentVariable("XIAOCHENG_EXAM_NOW");
+        return DateTime.TryParse(value, out var parsed) ? parsed : DateTime.Now;
     }
 }

@@ -8,7 +8,7 @@ description: 监听“小橙看班”(inArt_PC) 的目标窗口出现/标题变�
 entranceAssembly: XiaoChengLink.dll
 url: "https://github.com/MuttonIsHere/ClassIsland.XiaoChengLink"
 apiVersion: 2.1.0.0
-version: 2.1.1.0
+version: 2.1.2.0
 author: XiaoChengLink
 repoOwner: MuttonIsHere
 repoName: ClassIsland.XiaoChengLink

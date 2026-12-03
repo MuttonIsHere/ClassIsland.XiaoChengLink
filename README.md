@@ -549,22 +549,52 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build-env\verify-plu
 
 ---
 
-## 考试模式全局免打扰（v2.1.0）
+## 考试模式全局免打扰（v2.1.2 重写）
 
-考试进行中（ExamClock 判定），ClassIsland 的上课/下课铃、自动化提醒都会被静默拦截，
-**地震预警永远放行**。
+考试进行中（ExamClock 判定），ClassIsland 的上课/下课铃、自动化提醒、其它插件
+（EntertainingIsland / AIIsland / QQListener…）的提醒都会被静默拦截，**地震预警永远放行**。
 
-- 实现：注册优先级 `-100000` 的 `INotificationConsumer`；来源 GUID 与名称通过反射读取
-- 放行：`ticket.Cancel()` 退回提醒主机，交给下一个消费者播放
-- 拦截：取消提醒的 `CompletedTokenSource`，静默完成
-- 白名单默认：`B27C0AF3-C917-44DE-A61D-8010C3F3FB92`（地震预警）
-- 联调开关：`examDndDryRun`（干跑）、`examDndForceActive`（强制考试中）、`examDndSelfTest`（开机自检）
+### 旧版为什么没拦住（2026-12-03 事故复盘）
 
-日志示例：
+| 问题 | 后果 |
+|---|---|
+| `ExamDndConsumer` 只看 `ExamModeState` 缓存，而缓存由 20 秒轮询更新 | 考试刚开始的 0–20 秒内，`Accepts` 仍是「未考试」，提醒直接放行 |
+| `ExamMonitor` 读库失败只写 Debug 日志 | 库路径/权限/脚本异常时，状态永远停在「未考试」，日志里看不出来 |
+| `read-examclock.ps1` 用 `[string]$value` 输出 `ExamDate` | 32 位 PowerShell 的区域设置可能是 en-US，输出 `12/03/2026`；64 位插件按 zh-CN 解析时可能月/日颠倒，ExamClock 有行却判定“未考试” |
+
+### 新架构
 
 ```
-[调课中枢] 考试静默：来源=地震预警（b27c0af3-...）→ 放行（白名单）
-[调课中枢] 考试静默：来源=未知提供方（11111111-...）→ 拦截
+Data.idb 变化 ──FileSystemWatcher──▶ ExamStateService（~1s 内刷新）
+                                        │
+通知到达 ──▶ ExamDndConsumer.Accepts ───┤ 状态超过 2s 就同步查库（跳过缓存）
+                                        │
+            ExamDndConsumer.Receive ────┤ 收到票据后再校验一次
+                                        │
+            来源=白名单？ ──是──▶ ticket.Cancel() 交给下一个消费者
+                          └否──▶ Cancel(CompletedTokenSource) + Cancel(ticket) 静默
+```
+
+- **优先级 `int.MinValue`**：排在 MainWindowLine（-1）和其它插件之前，先拿到提醒。
+- **每票二次校验**：`Accepts` 通过后、真正播放前，再读一次状态，防止“判断完就考试”的竞态。
+- **源头闭嘴**：本插件发提醒前强制查库（`EnsureFresh(TimeSpan.Zero, force:true)`），
+  考试中直接 `return false`，连 `NotificationRequest` 都不创建。
+- **考试提醒自己的旁路**：开始/15 分/5 分/结束提醒带内部标记（AsyncLocal），
+  消费者只对这几条让位；普通消息仍按来源 GUID 拦截，不能整体放行。
+- **失败兜底**：读库失败保留上一次状态并 WARN（60 秒节流），通知到达时还会强制重试。
+- **白名单**：`B27C0AF3-C917-44DE-A61D-8010C3F3FB92`（地震预警）。
+- **联调开关**：`examDndDryRun`（干跑）、`examDndForceActive`（强制考试中）、`examDndSelfTest`（开机自检）。
+
+日志示例（真机自检）：
+
+```
+[考试状态] 进入考试：语文（ExamClock 1 行）→ 除白名单外全部静默
+[考试静默] 已注册（优先级 -2147483648 …）
+[考试静默] 内部白名单放行（考试提醒）：来源=小橙看班联动（6f1b2c3d-…）
+[考试静默] 已拦截：来源=未知提供方（11111111-…）
+[考试静默] 白名单放行：来源=地震预警（b27c0af3-…）
+[考试静默] 本插件提醒已抑制（考试中，科目=语文）：考试模式 / 自检·普通消息（应被抑制）
+[考试自检] 普通消息发送结果=False
 ```
 
 > 注意：来源字段是 ClassIsland 的 internal 成员，本功能依赖反射；ClassIsland 大版本升级后需复测。

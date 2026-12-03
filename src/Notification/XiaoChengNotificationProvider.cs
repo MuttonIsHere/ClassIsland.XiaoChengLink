@@ -43,10 +43,17 @@ public sealed class XiaoChengNotificationProvider : NotificationProviderBase
     private static readonly TimeSpan UiDispatchTimeout = TimeSpan.FromSeconds(5);
 
     /// <summary>同步发送一条提醒（内部切到 Avalonia UI 线程后入队，不会长时间阻塞后台线程）。</summary>
-    public void Notify(string maskText, string overlayText, int maskSeconds = 3, int overlaySeconds = 8, string? colorHex = null)
+    public void Notify(
+        string maskText,
+        string overlayText,
+        int maskSeconds = 3,
+        int overlaySeconds = 8,
+        string? colorHex = null,
+        bool bypassExamDnd = false)
     {
         if (Dispatcher.UIThread.CheckAccess())
         {
+            using var scope = bypassExamDnd ? ExamDndBypass.Enter() : null;
             ShowNotification(BuildRequest(maskText, overlayText, maskSeconds, overlaySeconds, colorHex));
             return;
         }
@@ -56,6 +63,7 @@ public sealed class XiaoChengNotificationProvider : NotificationProviderBase
         {
             try
             {
+                using var scope = bypassExamDnd ? ExamDndBypass.Enter() : null;
                 ShowNotification(BuildRequest(maskText, overlayText, maskSeconds, overlaySeconds, colorHex));
             }
             catch
@@ -66,10 +74,19 @@ public sealed class XiaoChengNotificationProvider : NotificationProviderBase
     }
 
     /// <summary>异步发送一条提醒（在 Avalonia UI 线程构造并发送）。</summary>
-    public Task NotifyAsync(string maskText, string overlayText, int maskSeconds = 3, int overlaySeconds = 8, string? colorHex = null)
+    public Task NotifyAsync(
+        string maskText,
+        string overlayText,
+        int maskSeconds = 3,
+        int overlaySeconds = 8,
+        string? colorHex = null,
+        bool bypassExamDnd = false)
     {
         var operation = Dispatcher.UIThread.InvokeAsync(() =>
-            ShowNotification(BuildRequest(maskText, overlayText, maskSeconds, overlaySeconds, colorHex)));
+        {
+            using var scope = bypassExamDnd ? ExamDndBypass.Enter() : null;
+            ShowNotification(BuildRequest(maskText, overlayText, maskSeconds, overlaySeconds, colorHex));
+        });
         return operation.GetTask();
     }
 
