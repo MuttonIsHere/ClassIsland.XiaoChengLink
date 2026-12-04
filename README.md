@@ -598,3 +598,14 @@ Data.idb 变化 ──FileSystemWatcher──▶ ExamStateService（~1s 内刷�
 ```
 
 > 注意：来源字段是 ClassIsland 的 internal 成员，本功能依赖反射；ClassIsland 大版本升级后需复测。
+
+---
+
+## v2.1.4 图标更新
+
+- 新图标：橙色渐变圆角底 + 深色玻璃质感屏幕 + 发光青色眼睛 + 两道信号弧线。
+- 设计：Apple 风格拟物/渐变；无电缆尾巴、无卡通耳朵，深色屏幕带高光与内阴影。
+- 文件：`icon.png`（256×256 透明 PNG）、`icon.svg`（矢量源，改色/放大均可）。
+- 功能代码无变更；考试静默仍为 v2.1.2 的 `int.MinValue` + 事件驱动 + 发送前强制查库架构。
+
+
