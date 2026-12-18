@@ -383,9 +383,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build-env\verify-plu
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `processNames` | string[] | `["inArt_PC"]` | 目标进程名（不含 `.exe`，不区分大小写）。留空数组 = 不限制进程（会扫描所有顶层窗口，慎用）。 |
-| `windowTitlePatterns` | string[] | `["消息提醒","班级课表"]` | 顶层窗口标题的**正则**（不区分大小写）。 |
-| `windowClassPatterns` | string[] | `["^FMTfrm","^TForm","^Tfrm"]` | 顶层窗口**类名**正则。Delphi/VCL 弹出窗体常常没有标题或标题不变，类名（FMTfrmXxx/TFormXxx）更稳定；标题与类名是“或”关系。 |
+| `windowTitlePatterns` | string[] | `["^消息提醒$","^全屏播报$"]` | 顶层窗口标题的**正则**（不区分大小写）。默认只匹配真正的消息窗体，不再包含「班级课表」「老师」。 |
+| `windowClassPatterns` | string[] | `["^FMTfrmMessageCenter$","^FMTfrmText2Voice$"]` | 顶层窗口**类名**正则。默认只匹配消息窗体 `FMTfrmMessageCenter` / `FMTfrmText2Voice`；点开菜单、设置、班级课表等功能窗体不再触发。 |
 | `ignoreWindowClassPatterns` | string[] | `["^FMTfrmIcon$","^TfrmTrayIcon$","^TFMAppClass$"]` | 不参与任何触发的窗口类名（默认忽略托盘图标/隐藏应用窗，避免程序启动误报）。 |
+| `restrictToMessageWindows` | bool | `true` | 代码层二次过滤：即使 `windowClassPatterns` 仍配置为宽泛的 `^FMTfrm`，也只允许 `messageWindowClassPatterns/messageWindowTitlePatterns` 命中的消息窗体触发。 |
+| `messageWindowClassPatterns` | string[] | `["^FMTfrmMessageCenter$","^FMTfrmText2Voice$"]` | 真正消息窗体的类名正则（`restrictToMessageWindows=true` 时生效）。 |
+| `messageWindowTitlePatterns` | string[] | `["^消息提醒$","^全屏播报$"]` | 真正消息窗体的标题正则（`restrictToMessageWindows=true` 时生效）。 |
 | `keywordMatchWindowTitle` | bool | `false` | 关键词是否也匹配窗口标题。默认 false：小橙看班标题恒为「消息提醒」，含标题会每次新窗口都误报。 |
 | `notificationThrottleSeconds` | int | `12` | 全局提醒节流：任一提醒发出后此时长内不再发下一条，避免程序重启/多窗口连发。0=关闭。 |
 | `triggerOnVisualChange` | bool | `true` | 是否启用“窗口画面变化”触发（PrintWindow 截图网格哈希，不做 OCR）。小橙看班常驻消息窗靠它感知新消息。 |
@@ -395,6 +398,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build-env\verify-plu
 | `readMessageBodyFromDatabase` | bool | `true` | 是否从本地 `Data.idb` 读取最新消息正文附加到提醒（见 §0.8）。 |
 | `messageDatabasePath` | string | `""` | 数据库路径；留空 = 自动从 inArt_PC 进程目录找 `Data.idb`。 |
 | `messageBodyMaxAgeSeconds` | int | `3600` | 只接受最近 N 秒内的消息作为正文；0 = 不限制。 |
+| `requireFreshDatabaseMessage` | bool | `true` | 必须读到新鲜数据库消息才发提醒。仅窗口出现/画面变化/关键词命中但库里没有新记录时只记日志、不弹提醒；短暂重试 2 次等待落库。 |
+| `messageDedupeSeconds` | int | `120` | 同一消息（表+时间+发送人+正文）在此秒数内只提醒一次；0 = 不去重。 |
 | `messageBodyMaxChars` | int | `300` | 正文最大长度（超出截断）。 |
 | `pollIntervalMs` | int | `1500` | 轮询间隔（运行时钳制到 500–60000 ms）。 |
 | `keywords` | string[] | `["消息","提醒","作业","考试","通知","点名","请假"]` | 关键词列表。 |
@@ -607,5 +612,51 @@ Data.idb 变化 ──FileSystemWatcher──▶ ExamStateService（~1s 内刷�
 - 设计：Apple 风格拟物/渐变；无电缆尾巴、无卡通耳朵，深色屏幕带高光与内阴影。
 - 文件：`icon.png`（256×256 透明 PNG）、`icon.svg`（矢量源，改色/放大均可）。
 - 功能代码无变更；考试静默仍为 v2.1.2 的 `int.MinValue` + 事件驱动 + 发送前强制查库架构。
+
+---
+
+## v2.1.5 消息误报修复 / 语音对讲纯遮罩 / 独立提醒设置
+
+### 1. 点菜单不再误报新消息
+
+旧版默认 `windowClassPatterns` 为 `^FMTfrm / ^TForm / ^Tfrm`，小橙看班的菜单、设置、班级课表等
+任意窗体出现/重绘都会触发“窗口出现/画面变化”，再带着“正文读取失败”文案弹提醒。现改为三道闸：
+
+1. **只认消息窗体**：`restrictToMessageWindows=true` 时只允许 `FMTfrmMessageCenter`（消息提醒）与
+   `FMTfrmText2Voice`（全屏播报）触发；`FMTfrmClassCourse`（班级课表）、设置、老师列表、菜单窗体全部忽略。
+2. **必须有新鲜数据库消息**：`requireFreshDatabaseMessage=true` 时，窗口事件只作为“去查库”的触发器；
+   `Data.idb` 没有新鲜消息时只记录 `[消息校验] 忽略…`，**不创建提醒**。画面先于落库时短暂重试 2 次（各 700ms）。
+3. **按消息去重**：`messageDedupeSeconds=120`，同一 `表+时间+发送人+正文` 只提醒一次；多条窗口事件合并成一条提醒。
+
+日志示例：
+
+```
+[消息校验] 忽略 1 条窗口触发：未发现新鲜数据库消息（触发前 30 秒内 Data.idb 没有新记录；触发窗口类=FMTfrmMessageCenter 标题=消息提醒）
+[消息去重] 120s 内同一消息已提醒过，忽略：table=ClassNotice time=2026-12-18 23:00:00
+提醒已入队（新消息，仅一条）：mask=「小橙看班」正文=「【班级通知】老师：明天考试」
+```
+
+### 2. 语音对讲只显示遮罩，无正文
+
+- 开始：遮罩文字 `老师正在说话`（`voiceIntercomStartNotificationText`），红色；
+- 结束：遮罩文字 `对讲已结束`（`voiceIntercomEndNotificationText`），绿色；
+- 不再创建 `OverlayContent`（`SendMaskOnlyAsync`），所以不会出现“正文”区域，也不存在正文停留 8 秒的问题。
+
+### 3. ClassIsland「提醒」设置里拆成独立选项卡
+
+插件注册了 3 个官方 `NotificationProviderBase`，在 ClassIsland `设置 → 提醒` 中各有独立设置
+（是否启用特殊设置、提醒语音、强调特效、音效、置顶等）：
+
+| 提供方名称 | GUID | 用途 |
+|---|---|---|
+| 小橙看班 · 消息提醒 | `6F1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D`（沿用原 GUID） | 新消息提醒 |
+| 小橙看班 · 语音对讲 | `7A2B3C4D-5E6F-4A7B-8C9D-0E1F2A3B4C5D` | 老师正在说话 / 对讲已结束（仅遮罩） |
+| 小橙看班 · 考试提醒 | `8B3C4D5E-6F7A-4B8C-9D0E-1F2A3B4C5D6E` | 考试开始/15 分/5 分/结束 |
+
+### 4. 考试静默注册更稳
+
+`ExamDndConsumer.StartAsync` 改为在 Avalonia UI 线程注册并最多重试 8 次（每次间隔 500ms），
+避免宿主启动时多插件并发改 `RegisteredConsumers` 导致 `Collection was modified` / `Call from invalid thread`。
+
 
 

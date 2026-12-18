@@ -76,8 +76,11 @@ public sealed class XiaoChengLinkPlugin : PluginBase
             // 调课联动：把读到的消息正文转发给「QQ 调课同步」插件（存在时）
             services.AddSingleton<Integration.TiaokeBridgeClient>();
 
-            // 5) 提醒提供方：注册元数据 + 可注入单例 + IHostedService（宿主启动时构造/启动）
-            AddSharedNotificationProvider<XiaoChengNotificationProvider>(services);
+            // 5) 提醒提供方：三个独立提供方（消息提醒 / 语音对讲 / 考试提醒），
+            //    在 ClassIsland「提醒」设置中各自拥有独立选项卡与设置。
+            AddSharedNotificationProvider<XiaoChengMessageNotificationProvider>(services);
+            AddSharedNotificationProvider<XiaoChengVoiceNotificationProvider>(services);
+            AddSharedNotificationProvider<XiaoChengExamNotificationProvider>(services);
 
             // 6) 提醒封装（内部使用上面的提供方实例）
             services.AddSingleton<ClassIslandNotifier>();

@@ -259,39 +259,73 @@ public sealed class ExamDndConsumer : INotificationConsumer, IHostedService
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        try
-        {
-            _host = IAppHost.GetService<INotificationHostService>();
-            _host.RegisterNotificationConsumer(this, ConsumerPriority);
-
-            _showNotificationMethod = _host.GetType().GetMethod(
-                "ShowNotification",
-                BindingFlags.Public | BindingFlags.Instance,
-                null,
-                new[] { typeof(NotificationRequest), typeof(Guid), typeof(Guid), typeof(bool), typeof(bool) },
-                null);
-
-            if (CompletedTokenSourceProperty is null)
-            {
-                PluginLog.Error("[考试静默] 反射初始化失败：找不到 CompletedTokenSource，拦截将退化为「只挡不消」");
-            }
-
-            var whitelist = string.Join(", ", _options.ExamDndWhitelistProviderGuids ?? Array.Empty<string>());
-            PluginLog.Info(
-                $"[考试静默] 已注册（优先级 {ConsumerPriority}，开关={_options.ExamDndEnabled}，" +
-                $"干跑={_options.ExamDndDryRun}，白名单=[{whitelist}]）");
-
-            if (_options.ExamDndSelfTest)
-            {
-                _ = Task.Run(RunSelfTestAsync);
-            }
-        }
-        catch (Exception ex)
-        {
-            PluginLog.Warn("[考试静默] 注册消费者失败：" + ex.GetType().Name + "：" + ex.Message);
-        }
-
+        // 宿主启动时多个插件会并发操作 RegisteredConsumers；此前在后台线程直接注册出现过
+        // "Collection was modified" / "Call from invalid thread"。改到 UI 线程并带重试。
+        _ = Task.Run(() => RegisterWithRetryAsync(cancellationToken), CancellationToken.None);
         return Task.CompletedTask;
+    }
+
+    private async Task RegisterWithRetryAsync(CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; attempt <= 8 && !cancellationToken.IsCancellationRequested; attempt++)
+        {
+            try
+            {
+                await Dispatcher.UIThread.InvokeAsync(RegisterCore);
+                if (_options.ExamDndSelfTest)
+                {
+                    _ = Task.Run(RunSelfTestAsync);
+                }
+
+                return;
+            }
+            catch (Exception ex)
+            {
+                PluginLog.Warn($"[考试静默] 注册消费者失败（第 {attempt}/8 次）：{ex.GetType().Name}：{ex.Message}");
+                try
+                {
+                    await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    private void RegisterCore()
+    {
+        _host ??= IAppHost.GetService<INotificationHostService>();
+        if (_host is null)
+        {
+            throw new InvalidOperationException("INotificationHostService 不可用");
+        }
+
+        // 上一次尝试可能已经插入但随后派发异常：先移除同实例，避免重复注册。
+        for (var i = 0; i < 3; i++)
+        {
+            try { _host.UnregisterNotificationConsumer(this); } catch { }
+        }
+
+        _host.RegisterNotificationConsumer(this, ConsumerPriority);
+
+        _showNotificationMethod = _host.GetType().GetMethod(
+            "ShowNotification",
+            BindingFlags.Public | BindingFlags.Instance,
+            null,
+            new[] { typeof(NotificationRequest), typeof(Guid), typeof(Guid), typeof(bool), typeof(bool) },
+            null);
+
+        if (CompletedTokenSourceProperty is null)
+        {
+            PluginLog.Error("[考试静默] 反射初始化失败：找不到 CompletedTokenSource，拦截将退化为「只挡不消」");
+        }
+
+        var whitelist = string.Join(", ", _options.ExamDndWhitelistProviderGuids ?? Array.Empty<string>());
+        PluginLog.Info(
+            $"[考试静默] 已注册（优先级 {ConsumerPriority}，开关={_options.ExamDndEnabled}，" +
+            $"干跑={_options.ExamDndDryRun}，白名单=[{whitelist}]）");
     }
 
     public Task StopAsync(CancellationToken cancellationToken)

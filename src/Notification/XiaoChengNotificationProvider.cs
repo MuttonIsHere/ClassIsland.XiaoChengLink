@@ -6,6 +6,12 @@
 //   再调用它的 ShowNotification(...)。INotificationHostService.ShowNotification(...) 是
 //   不可访问（internal 级别）的，不能从插件调用（实测编译报 CS0122）。
 //
+// v2.1.5 起拆成三个官方提醒提供方（在 ClassIsland「提醒」设置里各有独立选项卡，
+// 可分别设置是否启用特殊设置/语音/强调特效/音效/置顶）：
+//   · 小橙看班 · 消息提醒（保留原 GUID 6F1B2C3D…）
+//   · 小橙看班 · 语音对讲（新 GUID）
+//   · 小橙看班 · 考试提醒（新 GUID）
+//
 // 注意：
 //   · [NotificationProviderInfo] 在 2.1.0.1 的 4 参构造是 (string guid, string name, string iconGlyph, string description)，
 //     iconGlyph 是 FluentIcon 字形字符串，可以留空 ""（不是 1.x 的 PackIconKind 枚举）。
@@ -16,7 +22,6 @@
 //       2) 在 NotificationProviderRegistryService.RegisteredProviders 中按 GUID 找到本提供方注册信息，
 //          找不到会抛异常 —— 所以 Plugin.Initialize 里必须先调用 AddNotificationProvider<T>()；
 //       3) 创建 Avalonia FontIcon 控件（仅作为设置页图标，插件不启动 UI）。
-//   · 【需实测】提供方构造/ShowNotification 在真机上的线程要求与显示效果。
 
 using System;
 using System.Threading.Tasks;
@@ -28,24 +33,18 @@ using ClassIsland.Core.Models.Notification;
 
 namespace XiaoChengLink.Notification;
 
-/// <summary>“小橙看班联动”提醒提供方。</summary>
-[NotificationProviderInfo(
-    "6F1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D",
-    "小橙看班联动",
-    "",
-    "由窗口文本/窗口出现监控触发的提醒")]
-public sealed class XiaoChengNotificationProvider : NotificationProviderBase
+/// <summary>小橙看班提醒提供方公共实现（具体提供方只负责各自的 GUID/名称/设置页条目）。</summary>
+public abstract class XiaoChengNotificationProviderBase : NotificationProviderBase
 {
     // 【真机实测 · 重要】NotificationContent.CreateTwoIconsMask(...) 内部会 new LucideIconSource()
     // （AvaloniaObject），Avalonia 要求它必须在 UI 线程创建；从 BackgroundService 线程调用会抛
     // "Call from invalid thread"（2026-11-08 本机联调实测，见 research/e2e/）。
     // 因此：所有 NotificationRequest 的构造 + ShowNotification 都切到 Avalonia UI 线程执行。
-    private static readonly TimeSpan UiDispatchTimeout = TimeSpan.FromSeconds(5);
 
     /// <summary>同步发送一条提醒（内部切到 Avalonia UI 线程后入队，不会长时间阻塞后台线程）。</summary>
     public void Notify(
         string maskText,
-        string overlayText,
+        string? overlayText,
         int maskSeconds = 3,
         int overlaySeconds = 8,
         string? colorHex = null,
@@ -76,7 +75,7 @@ public sealed class XiaoChengNotificationProvider : NotificationProviderBase
     /// <summary>异步发送一条提醒（在 Avalonia UI 线程构造并发送）。</summary>
     public Task NotifyAsync(
         string maskText,
-        string overlayText,
+        string? overlayText,
         int maskSeconds = 3,
         int overlaySeconds = 8,
         string? colorHex = null,
@@ -90,9 +89,15 @@ public sealed class XiaoChengNotificationProvider : NotificationProviderBase
         return operation.GetTask();
     }
 
-    private static NotificationRequest BuildRequest(string maskText, string overlayText, int maskSeconds, int overlaySeconds, string? colorHex)
+    private static NotificationRequest BuildRequest(
+        string maskText,
+        string? overlayText,
+        int maskSeconds,
+        int overlaySeconds,
+        string? colorHex)
     {
         var brush = BuildBrush(colorHex);
+        var hasOverlay = !string.IsNullOrWhiteSpace(overlayText);
         return new NotificationRequest
         {
             MaskContent = NotificationContent.CreateTwoIconsMask(
@@ -102,13 +107,16 @@ public sealed class XiaoChengNotificationProvider : NotificationProviderBase
                     content.Duration = TimeSpan.FromSeconds(Math.Max(maskSeconds, 1));
                     if (brush is not null) content.Color = brush;
                 }),
-            OverlayContent = NotificationContent.CreateSimpleTextContent(
-                overlayText,
-                content =>
-                {
-                    content.Duration = TimeSpan.FromSeconds(Math.Max(overlaySeconds, 1));
-                    if (brush is not null) content.Color = brush;
-                }),
+            // v2.1.5：overlayText 为空时完全不创建正文（语音对讲只显示遮罩文字）。
+            OverlayContent = hasOverlay
+                ? NotificationContent.CreateSimpleTextContent(
+                    overlayText!,
+                    content =>
+                    {
+                        content.Duration = TimeSpan.FromSeconds(Math.Max(overlaySeconds, 1));
+                        if (brush is not null) content.Color = brush;
+                    })
+                : null,
         };
     }
 
@@ -128,4 +136,34 @@ public sealed class XiaoChengNotificationProvider : NotificationProviderBase
             return null;
         }
     }
+}
+
+/// <summary>“小橙看班 · 消息提醒”提供方（保留原 GUID，兼容已有配置）。</summary>
+[NotificationProviderInfo(
+    "6F1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D",
+    "小橙看班 · 消息提醒",
+    "",
+    "消息提醒窗口 / 数据库新消息触发的提醒")]
+public sealed class XiaoChengMessageNotificationProvider : XiaoChengNotificationProviderBase
+{
+}
+
+/// <summary>“小橙看班 · 语音对讲”提供方（独立提醒设置，只发遮罩无正文）。</summary>
+[NotificationProviderInfo(
+    "7A2B3C4D-5E6F-4A7B-8C9D-0E1F2A3B4C5D",
+    "小橙看班 · 语音对讲",
+    "",
+    "语音对讲开始 / 结束的遮罩提醒")]
+public sealed class XiaoChengVoiceNotificationProvider : XiaoChengNotificationProviderBase
+{
+}
+
+/// <summary>“小橙看班 · 考试提醒”提供方（独立提醒设置）。</summary>
+[NotificationProviderInfo(
+    "8B3C4D5E-6F7A-4B8C-9D0E-1F2A3B4C5D6E",
+    "小橙看班 · 考试提醒",
+    "",
+    "考试开始 / 15 分钟 / 5 分钟 / 结束提醒")]
+public sealed class XiaoChengExamNotificationProvider : XiaoChengNotificationProviderBase
+{
 }

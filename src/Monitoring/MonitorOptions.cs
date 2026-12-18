@@ -78,23 +78,38 @@ public sealed class MonitorOptions
 
     /// <summary>
     /// 目标窗口标题正则（对顶层窗口标题做 Regex 匹配，不区分大小写）。
-    /// 默认 ["消息提醒", "班级课表"]；留空表示该进程的所有顶层窗口都监控。
+    /// 默认 ["^消息提醒$", "^全屏播报$"]；留空表示该进程的所有顶层窗口都监控。
+    /// 注意：默认不再包含「班级课表」「老师」等普通功能窗体。
     /// </summary>
-    public string[] WindowTitlePatterns { get; set; } = new[] { "消息提醒", "班级课表" };
+    public string[] WindowTitlePatterns { get; set; } = new[] { "^消息提醒$", "^全屏播报$" };
 
     /// <summary>
     /// 目标窗口**类名**正则（对 GetClassName 结果匹配，不区分大小写）。
     /// 对 Delphi/VCL 程序（如小橙看班）尤其有用：很多通知/弹出窗体标题为空或标题不变，
-    /// 但类名带稳定前缀（FMTfrmXxx / TFormXxx / TfrmXxx）。默认匹配这三类前缀。
+    /// 但类名带稳定前缀（FMTfrmXxx / TFormXxx / TfrmXxx）。默认只匹配真正的消息窗体，
+    /// 避免点开菜单/设置/班级课表等功能窗体被当成新消息。
     /// 标题与类名是“或”关系；两者都为空 = 该进程所有顶层窗口都监控。
     /// </summary>
-    public string[] WindowClassPatterns { get; set; } = new[] { "^FMTfrm", "^TForm", "^Tfrm" };
+    public string[] WindowClassPatterns { get; set; } = new[] { "^FMTfrmMessageCenter$", "^FMTfrmText2Voice$" };
 
     /// <summary>
     /// 要忽略的窗口类名正则（不参与任何触发）。默认忽略小橙看班的托盘图标/隐藏应用窗，
     /// 避免程序启动时图标窗口出现造成误报；标题/类名正则仍可单独配置。
     /// </summary>
     public string[] IgnoreWindowClassPatterns { get; set; } = new[] { "^FMTfrmIcon$", "^TfrmTrayIcon$", "^TFMAppClass$" };
+
+    /// <summary>
+    /// 是否只允许“真正的消息窗体”触发提醒（默认 true）。即使 windowClassPatterns 仍配置为
+    /// 宽泛的 ^FMTfrm / ^TForm / ^Tfrm，也只处理 messageWindowClassPatterns / messageWindowTitlePatterns
+    /// 命中的窗体（FMTfrmMessageCenter、FMTfrmText2Voice），其它菜单/设置/课表窗体一律忽略。
+    /// </summary>
+    public bool RestrictToMessageWindows { get; set; } = true;
+
+    /// <summary>真正消息窗体的类名正则（RestrictToMessageWindows=true 时生效）。</summary>
+    public string[] MessageWindowClassPatterns { get; set; } = new[] { "^FMTfrmMessageCenter$", "^FMTfrmText2Voice$" };
+
+    /// <summary>真正消息窗体的标题正则（RestrictToMessageWindows=true 时生效）。</summary>
+    public string[] MessageWindowTitlePatterns { get; set; } = new[] { "^消息提醒$", "^全屏播报$" };
 
     /// <summary>
     /// 关键词是否也匹配“窗口标题”。默认 false：小橙看班标题恒为「消息提醒」，
@@ -127,7 +142,7 @@ public sealed class MonitorOptions
 
     /// <summary>
     /// 是否从“小橙看班”本地数据库（Data.idb）读取最新消息正文，附加到 ClassIsland 提醒中。默认 true。
-    /// 若读取失败（数据库不存在/版本变化/权限问题），自动退回通用提示，不影响触发。
+    /// v2.1.5 起与 requireFreshDatabaseMessage 配合：读不到新鲜消息时不再弹“读取失败”提醒。
     /// </summary>
     public bool ReadMessageBodyFromDatabase { get; set; } = true;
 
@@ -136,6 +151,16 @@ public sealed class MonitorOptions
 
     /// <summary>只接受最近 N 秒内的消息作为正文；0 = 不限制（默认 3600 秒）。</summary>
     public int MessageBodyMaxAgeSeconds { get; set; } = 3600;
+
+    /// <summary>
+    /// 必须读到“新鲜数据库消息”才发提醒（默认 true，需 readMessageBodyFromDatabase=true）。
+    /// 仅靠窗体出现/画面变化/关键词命中但数据库没有新记录时，只记日志、不弹提醒，
+    /// 避免点菜单/功能窗体被误判为新消息。仅当确实无法读库时才考虑关闭。
+    /// </summary>
+    public bool RequireFreshDatabaseMessage { get; set; } = true;
+
+    /// <summary>同一消息去重窗口（秒）：相同表+时间+发送人+正文在此时长内只提醒一次。0 = 不去重。</summary>
+    public int MessageDedupeSeconds { get; set; } = 120;
 
     /// <summary>
     /// 消息“新鲜度”窗口（秒）：只把触发前最近 N 秒内写入数据库的记录当作本次提醒的正文。
@@ -193,10 +218,10 @@ public sealed class MonitorOptions
     /// <summary>组件对讲中文字颜色（#RRGGBB）。</summary>
     public string VoiceIntercomActiveColor { get; set; } = "#EF4444";
 
-    /// <summary>开始对讲提醒的正文。</summary>
+    /// <summary>开始对讲提醒的遮罩文字（只显示遮罩，不创建正文）。</summary>
     public string VoiceIntercomStartNotificationText { get; set; } = "老师正在说话";
 
-    /// <summary>结束对讲提醒的正文。</summary>
+    /// <summary>结束对讲提醒的遮罩文字（只显示遮罩，不创建正文）。</summary>
     public string VoiceIntercomEndNotificationText { get; set; } = "对讲已结束";
 
     /// <summary>开始提醒颜色（#RRGGBB）。</summary>
@@ -247,6 +272,8 @@ public sealed class MonitorOptions
         WindowTitlePatterns = NormalizeArray(WindowTitlePatterns, Array.Empty<string>());
         WindowClassPatterns = NormalizeArray(WindowClassPatterns, Array.Empty<string>());
         IgnoreWindowClassPatterns = NormalizeArray(IgnoreWindowClassPatterns, Array.Empty<string>());
+        MessageWindowClassPatterns = NormalizeArray(MessageWindowClassPatterns, new[] { "^FMTfrmMessageCenter$", "^FMTfrmText2Voice$" });
+        MessageWindowTitlePatterns = NormalizeArray(MessageWindowTitlePatterns, new[] { "^消息提醒$", "^全屏播报$" });
         Keywords = NormalizeArray(Keywords, Array.Empty<string>());
 
         VisualChangeThresholdPercent = Math.Clamp(VisualChangeThresholdPercent, 0.01, 50.0);
@@ -256,6 +283,7 @@ public sealed class MonitorOptions
         MessageBodyMaxAgeSeconds = Math.Clamp(MessageBodyMaxAgeSeconds, 0, 86400);
         MessageBodyMaxChars = Math.Clamp(MessageBodyMaxChars, 20, 2000);
         MessageBodyFreshSeconds = Math.Clamp(MessageBodyFreshSeconds, 1, 600);
+        MessageDedupeSeconds = Math.Clamp(MessageDedupeSeconds, 0, 3600);
         VoiceIntercomStartDebounceSeconds = Math.Clamp(VoiceIntercomStartDebounceSeconds, 1, 30);
         VoiceIntercomEndDebounceSeconds = Math.Clamp(VoiceIntercomEndDebounceSeconds, 1, 30);
         if (VoiceIntercomWindowClassPatterns is null || VoiceIntercomWindowClassPatterns.Length == 0)

@@ -217,10 +217,12 @@ public sealed class VoiceIntercomMonitor : BackgroundService
                 return;
             }
 
-            var sent = await _notifier.SendAsync(text, "语音对讲", CancellationToken.None, color).ConfigureAwait(false);
+            var sent = await _notifier
+                .SendMaskOnlyAsync(text, color, CancellationToken.None, NotificationCategory.Voice)
+                .ConfigureAwait(false);
             if (sent)
             {
-                PluginLog.Info($"语音对讲提醒已入队：{(start ? "开始" : "结束")}「{text}」");
+                PluginLog.Info($"语音对讲提醒已入队（仅遮罩，无正文）：{(start ? "开始" : "结束")}「{text}」");
             }
         }
         catch (Exception ex)

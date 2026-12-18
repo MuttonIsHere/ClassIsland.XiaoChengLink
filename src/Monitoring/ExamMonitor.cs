@@ -182,8 +182,8 @@ public sealed class ExamMonitor : BackgroundService
     private void Notify(string text, string color)
     {
         PluginLog.Info("考试提醒：" + text);
-        // bypassExamDnd=true：考试提醒本身必须能穿过考试静默。
-        _ = _notifier.SendAsync(text, "考试模式", CancellationToken.None, color, bypassExamDnd: true);
+        // bypassExamDnd=true：考试提醒本身必须能穿过考试静默；category=Exam 使用独立提供方/设置。
+        _ = _notifier.SendAsync(text, "考试模式", CancellationToken.None, color, bypassExamDnd: true, category: NotificationCategory.Exam);
     }
 
     private async Task RunGateSelfTestAsync()

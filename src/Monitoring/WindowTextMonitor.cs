@@ -18,6 +18,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Hosting;
@@ -59,6 +60,14 @@ public sealed class WindowTextMonitor : BackgroundService
     /// <summary>上次「调课联动兜底轮询」读数据库的时间（UTC）。</summary>
     private DateTime _lastTiaokePollUtc = DateTime.MinValue;
 
+    /// <summary>真正消息窗体的类名/标题正则（RestrictToMessageWindows=true 时用于二次过滤）。</summary>
+    private readonly Regex[] _messageClassRegexes;
+    private readonly Regex[] _messageTitleRegexes;
+
+    /// <summary>最近一次已提醒的消息标识（表|时间|发送人|正文）与时间，用于同一消息去重。</summary>
+    private string _lastNotifiedMessageKey = string.Empty;
+    private DateTime _lastNotifiedMessageUtc = DateTime.MinValue;
+
     public WindowTextMonitor(
         MonitorOptions options,
         WindowScanner scanner,
@@ -75,6 +84,8 @@ public sealed class WindowTextMonitor : BackgroundService
         _notifier = notifier;
         _messageReader = messageReader;
         _tiaokeBridge = tiaokeBridge;
+        _messageClassRegexes = CompilePatterns(options.MessageWindowClassPatterns);
+        _messageTitleRegexes = CompilePatterns(options.MessageWindowTitlePatterns);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -157,6 +168,13 @@ public sealed class WindowTextMonitor : BackgroundService
             // 语音对讲/录音播放窗口由 VoiceIntercomMonitor 专门处理（组件 + 开始/结束提醒），
             // 普通“窗口出现/关键词/画面变化”监控忽略它，避免同一次播放弹两条提醒。
             if (IsVoiceIntercomWindow(window.ClassName))
+            {
+                continue;
+            }
+
+            // 只允许真正的消息窗体（FMTfrmMessageCenter / FMTfrmText2Voice）触发；
+            // 小橙看班的菜单、设置、班级课表等普通功能窗体即使命中宽泛的 ^FMTfrm 也直接忽略。
+            if (!IsMessageWindow(window))
             {
                 continue;
             }
@@ -276,12 +294,38 @@ public sealed class WindowTextMonitor : BackgroundService
         }
 
         // 从本地数据库读取最新消息正文（只在有提醒要发时才执行，避免轮询开销）。
+        LocalMessage? freshMessage = null;
         MessageReadResult? readResult = null;
         if (pending.Count > 0 && _options.ReadMessageBodyFromDatabase)
         {
             readResult = _messageReader.Read(triggerWindow?.ClassName, triggerWindow?.Title);
+
+            // 窗口画面可能先于数据库落盘：严格模式下短暂重试 2 次（约 1.4 秒），
+            // 避免真实消息因为“先刷新界面、后写库”被误当成无消息而漏掉。
+            if (readResult.Message is null && _options.RequireFreshDatabaseMessage)
+            {
+                for (var attempt = 0; attempt < 2 && readResult.Message is null; attempt++)
+                {
+                    try
+                    {
+                        await Task.Delay(700, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+
+                    readResult = _messageReader.Read(triggerWindow?.ClassName, triggerWindow?.Title);
+                    if (readResult.Message is not null)
+                    {
+                        PluginLog.Info($"数据库消息重试命中（第 {attempt + 1} 次重试）");
+                    }
+                }
+            }
+
             if (readResult.Message is not null)
             {
+                freshMessage = readResult.Message;
                 var message = readResult.Message;
                 PluginLog.Info(
                     $"数据库正文：table={message.Table} time={message.Time} " +
@@ -298,9 +342,20 @@ public sealed class WindowTextMonitor : BackgroundService
                     PluginLog.Warn("调课联动提交异常：" + ex.GetType().Name);
                 }
             }
-            else if (!string.IsNullOrWhiteSpace(readResult.Error))
+            else
             {
-                PluginLog.Warn($"数据库正文读取失败（将直接显示在提醒里）：{readResult.Error}");
+                if (!string.IsNullOrWhiteSpace(readResult.Error))
+                {
+                    PluginLog.Warn($"数据库正文读取失败：{readResult.Error}");
+                }
+
+                if (_options.RequireFreshDatabaseMessage)
+                {
+                    // 关键去抖：窗口出现/画面变化/关键词命中，但数据库没有新鲜消息 → 不是新消息，不弹提醒。
+                    PluginLog.Info(
+                        $"[消息校验] 忽略 {pending.Count} 条窗口触发：未发现新鲜数据库消息" +
+                        $"（{readResult.Error ?? "无记录"}；触发窗口类={triggerWindow?.ClassName} 标题={triggerWindow?.Title}）");
+                }
             }
         }
 
@@ -330,23 +385,125 @@ public sealed class WindowTextMonitor : BackgroundService
             }
         }
 
-        foreach (var notification in pending)
+        if (pending.Count > 0)
         {
-            // 弹窗只展示面向用户的三要素：【信息类型】发送人：正文；绝不显示窗口类名/进程名/英文表名。
-            var overlay = BuildUserFacingText(readResult?.Message, triggerWindow);
-            var sent = await _notifier.SendAsync(overlay, notification.MaskText, cancellationToken).ConfigureAwait(false);
-            PluginLog.Info(sent
-                ? $"提醒已入队：mask=「{notification.MaskText}」正文=「{Truncate(overlay, 200)}」"
-                : $"提醒发送失败（详见上一条 ERROR）：mask=「{notification.MaskText}」");
+            if (freshMessage is not null)
+            {
+                // 数据库确认为新消息：同一消息只弹一条；多条窗口触发合并为一次提醒。
+                var messageKey = BuildMessageKey(freshMessage);
+                if (IsDuplicateMessage(messageKey))
+                {
+                    PluginLog.Info(
+                        $"[消息去重] {_options.MessageDedupeSeconds}s 内同一消息已提醒过，忽略：" +
+                        $"table={freshMessage.Table} time={freshMessage.Time}");
+                }
+                else
+                {
+                    var overlay = BuildUserFacingText(freshMessage, triggerWindow);
+                    var mask = pending[0].MaskText;
+                    var sent = await _notifier.SendAsync(overlay, mask, cancellationToken).ConfigureAwait(false);
+                    if (sent)
+                    {
+                        _lastNotifiedMessageKey = messageKey;
+                        _lastNotifiedMessageUtc = DateTime.UtcNow;
+                        _lastAnyNotificationUtc = DateTime.UtcNow;
+                    }
+
+                    PluginLog.Info(sent
+                        ? $"提醒已入队（新消息，仅一条）：mask=「{mask}」正文=「{Truncate(overlay, 200)}」"
+                        : $"提醒发送失败（详见上一条 ERROR）：mask=「{mask}」");
+                }
+            }
+            else if (!_options.ReadMessageBodyFromDatabase || !_options.RequireFreshDatabaseMessage)
+            {
+                // 降级路径：未启用数据库正文 / 不要求新鲜消息时，才允许无正文的窗口提醒（保留全局节流）。
+                foreach (var notification in pending)
+                {
+                    if (!TryEnterGlobalThrottle())
+                    {
+                        break;
+                    }
+
+                    // 弹窗只展示面向用户的三要素：【信息类型】发送人：正文；绝不显示窗口类名/进程名/英文表名。
+                    var overlay = BuildUserFacingText(null, triggerWindow);
+                    var sent = await _notifier.SendAsync(overlay, notification.MaskText, cancellationToken).ConfigureAwait(false);
+                    PluginLog.Info(sent
+                        ? $"提醒已入队（降级路径，无数据库正文）：mask=「{notification.MaskText}」正文=「{Truncate(overlay, 200)}」"
+                        : $"提醒发送失败（详见上一条 ERROR）：mask=「{notification.MaskText}」");
+                }
+            }
+            // 严格模式且没有新鲜数据库消息：已在上方记录 [消息校验]，不发送任何提醒。
         }
 
         LogDiagnostics(windows.Count, matchedVisible);
         PruneCooldownTable();
     }
 
-    private bool IsVoiceIntercomWindow(string? className)
+    private static Regex[] CompilePatterns(string[]? patterns)
     {
-        if (string.IsNullOrWhiteSpace(className))
+        if (patterns is null || patterns.Length == 0)
+        {
+            return Array.Empty<Regex>();
+        }
+
+        var list = new List<Regex>(patterns.Length);
+        foreach (var pattern in patterns)
+        {
+            if (string.IsNullOrWhiteSpace(pattern))
+            {
+                continue;
+            }
+
+            try
+            {
+                list.Add(new Regex(pattern, RegexOptions.Compiled | RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(250)));
+            }
+            catch (Exception ex)
+            {
+                PluginLog.Warn($"消息窗体正则无效（已跳过）：{pattern}（{ex.Message}）");
+            }
+        }
+
+        return list.ToArray();
+    }
+
+    /// <summary>是否为真正的消息窗体（默认 FMTfrmMessageCenter / FMTfrmText2Voice）。</summary>
+    private bool IsMessageWindow(WindowSnapshot window)
+    {
+        if (!_options.RestrictToMessageWindows)
+        {
+            return true;
+        }
+
+        return MatchesAny(_messageClassRegexes, window.ClassName) || MatchesAny(_messageTitleRegexes, window.Title);
+    }
+
+    private static bool MatchesAny(Regex[] regexes, string? value)
+    {
+        if (regexes.Length == 0 || string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        foreach (var regex in regexes)
+        {
+            try
+            {
+                if (regex.IsMatch(value))
+                {
+                    return true;
+                }
+            }
+            catch (RegexMatchTimeoutException)
+            {
+            }
+        }
+
+        return false;
+    }
+
+    private bool IsVoiceIntercomWindow(string? className)
+    {        if (string.IsNullOrWhiteSpace(className))
         {
             return false;
         }
@@ -476,22 +633,45 @@ public sealed class WindowTextMonitor : BackgroundService
     /// <summary>加入待发提醒前统一做全局节流，避免程序重启/多窗口出现时连发多条。</summary>
     private bool TryAddPending(List<PendingNotification> pending, string maskText, string overlayText)
     {
-        var throttle = _options.NotificationThrottleSeconds;
-        if (throttle > 0)
-        {
-            var now = DateTime.UtcNow;
-            if (_lastAnyNotificationUtc != DateTime.MinValue &&
-                (now - _lastAnyNotificationUtc).TotalSeconds < throttle)
-            {
-                PluginLog.Debug($"全局节流（{throttle}s）内，跳过提醒：{overlayText}");
-                return false;
-            }
-
-            _lastAnyNotificationUtc = now;
-        }
-
         pending.Add(new PendingNotification(maskText, overlayText));
         return true;
+    }
+
+    /// <summary>仅在真正准备发送提醒时检查全局节流（避免被忽略的窗口事件把真实消息节流掉）。</summary>
+    private bool TryEnterGlobalThrottle()
+    {
+        var throttle = _options.NotificationThrottleSeconds;
+        if (throttle <= 0)
+        {
+            return true;
+        }
+
+        var now = DateTime.UtcNow;
+        if (_lastAnyNotificationUtc != DateTime.MinValue &&
+            (now - _lastAnyNotificationUtc).TotalSeconds < throttle)
+        {
+            PluginLog.Info($"全局节流（{throttle}s）内，跳过本次降级提醒");
+            return false;
+        }
+
+        _lastAnyNotificationUtc = now;
+        return true;
+    }
+
+    private static string BuildMessageKey(LocalMessage message)
+    {
+        return message.Table + "\u001f" + message.Time + "\u001f" + message.Sender + "\u001f" + message.Content;
+    }
+
+    private bool IsDuplicateMessage(string messageKey)
+    {
+        if (_options.MessageDedupeSeconds <= 0 || string.IsNullOrEmpty(_lastNotifiedMessageKey))
+        {
+            return false;
+        }
+
+        return string.Equals(_lastNotifiedMessageKey, messageKey, StringComparison.Ordinal) &&
+               (DateTime.UtcNow - _lastNotifiedMessageUtc).TotalSeconds < _options.MessageDedupeSeconds;
     }
 
     private void LogDiagnostics(int matchedCount, int matchedVisible)
@@ -514,6 +694,11 @@ public sealed class WindowTextMonitor : BackgroundService
         foreach (var window in _scanner.Scan())
         {
             // 仅为诊断再枚举一次成本很低（纯只读）；也可以复用本轮结果，这里为独立性保留。
+            if (IsVoiceIntercomWindow(window.ClassName) || !IsMessageWindow(window))
+            {
+                continue;
+            }
+
             descriptions.Add(Describe(window));
         }
 
@@ -725,6 +910,13 @@ public sealed class WindowTextMonitor : BackgroundService
 
     private bool TryEnterCooldown(string key)
     {
+        // 严格数据库校验模式下，是否重复由“消息标识去重”决定；窗口级冷却不能拦掉紧接着的
+        // 第二条真实消息（例如 10 秒内连发两条通知）。
+        if (_options.ReadMessageBodyFromDatabase && _options.RequireFreshDatabaseMessage)
+        {
+            return true;
+        }
+
         var now = DateTime.UtcNow;
         if (_options.CooldownSeconds > 0
             && _lastTriggerUtc.TryGetValue(key, out var last)

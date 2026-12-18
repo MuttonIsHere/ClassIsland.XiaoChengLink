@@ -137,7 +137,19 @@ public sealed class LocalMessageReader
 
     private static MessageReadResult Fail(string error)
     {
-        PluginLog.Warn("数据库正文读取失败：" + error);
+        // “没有新鲜消息”是正常状态（窗口重绘/非消息事件/兜底轮询），不刷 WARN；真正的读取失败才告警。
+        if (error.IndexOf("没有新记录", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            error.IndexOf("数据库里没有消息", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            error.IndexOf("no fresh message", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            error.IndexOf("no message found", StringComparison.OrdinalIgnoreCase) >= 0)
+        {
+            PluginLog.Debug("数据库正文读取：当前无新鲜消息（" + error + "）");
+        }
+        else
+        {
+            PluginLog.Warn("数据库正文读取失败：" + error);
+        }
+
         return new MessageReadResult { Error = error };
     }
 
