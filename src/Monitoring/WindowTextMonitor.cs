@@ -372,6 +372,7 @@ public sealed class WindowTextMonitor : BackgroundService
         // 不按 windows[0] 选表：应该查全部消息表；重复提交由 TiaokeBridgeClient 的去重集合挡掉。
         if (pending.Count == 0
             && _options.TiaokeLinkPollSeconds > 0
+            && IsTargetProcessRunning()
             && (DateTime.UtcNow - _lastTiaokePollUtc).TotalSeconds >= _options.TiaokeLinkPollSeconds)
         {
             _lastTiaokePollUtc = DateTime.UtcNow;
@@ -446,6 +447,38 @@ public sealed class WindowTextMonitor : BackgroundService
 
         LogDiagnostics(windows.Count, matchedVisible);
         PruneCooldownTable();
+    }
+
+    private bool IsTargetProcessRunning()
+    {
+        foreach (var name in _options.ProcessNames)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                continue;
+            }
+
+            try
+            {
+                var processes = System.Diagnostics.Process.GetProcessesByName(name.Trim());
+                var any = processes.Length > 0;
+                foreach (var process in processes)
+                {
+                    process.Dispose();
+                }
+
+                if (any)
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                // 进程枚举失败按未运行处理，下一轮再试。
+            }
+        }
+
+        return false;
     }
 
     private static Regex[] CompilePatterns(string[]? patterns)

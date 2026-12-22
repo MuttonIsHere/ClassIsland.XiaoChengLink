@@ -19,7 +19,8 @@
 
 ## 验证
 
-- 构建：0 warning / 0 error；`XiaoChengLink.cipx` 181,211 B，SHA256 `82a7d23bd06d7fe03540c626a19aa77e609a8a5de919673043a8eacaa36ea574`；DLL SHA256 `1e5c1e762f0e9033b9611411162220248bb341acfd0fd31275a90c1b9e3ea9ee`。
+- 构建：0 warning / 0 error；`XiaoChengLink.cipx` 181,375 B，SHA256 `c5bfe634f6c3bd25b973ccde9f5e9448f080456ce358d17d833b578365381600`；DLL SHA256 `c677e40fee4c7e2f98163f3ba745075747f04d4a2fe01ad0d792030e098a4b49`。
+- 兜底轮询仅在 `inArt_PC` 进程运行时执行，小橙看班未启动时不再每 30 秒误报「数据库正文读取失败」。
 - 多消息脚本实测：临时库副本插入两条 `ClassNotice`，返回两条且升序正确。
 - 宿主日志确认加载 `小橙看班联动(xiaocheng.link,2.1.6.0)`。
 
