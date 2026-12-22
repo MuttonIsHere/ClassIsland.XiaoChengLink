@@ -332,10 +332,17 @@ public sealed class WindowTextMonitor : BackgroundService
                     $"sender=「{Truncate(message.Sender, 60)}」 content=「{Truncate(message.Content, 80)}」" +
                     $"（触发窗口类={triggerWindow?.ClassName} 标题={triggerWindow?.Title}）");
 
-                // ── 调课联动：把正文交给「QQ 调课同步」插件解析（找不到对方插件时它会静默跳过） ──
+                // ── 调课联动：把本窗口内读到的全部新鲜消息逐条交给「不想换课表」解析 ──
+                // 不止转最新一条：多条通知同时到达时，较新的普通通知不能把老师的换课通知盖掉。
                 try
                 {
-                    _tiaokeBridge.TrySubmit(message.Content, message.Sender, message.Time);
+                    var messages = readResult.Messages.Count > 0
+                        ? readResult.Messages
+                        : new[] { message };
+                    foreach (var pendingMessage in messages)
+                    {
+                        _tiaokeBridge.TrySubmit(pendingMessage.Content, pendingMessage.Sender, pendingMessage.Time);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -361,20 +368,22 @@ public sealed class WindowTextMonitor : BackgroundService
 
         // ── 调课联动兜底轮询 ────────────────────────────────────────────────
         // 有些老师发通知不会触发窗口提醒（不弹窗/不变化），这里按低频间隔主动读一次数据库，
-        // 把可能是调课的消息交给「QQ 调课同步」。间隔由 TiaokeLinkPollSeconds 控制，0 表示关闭。
+        // 把最近窗口内所有可能是调课的消息交给「不想换课表」。
+        // 不按 windows[0] 选表：应该查全部消息表；重复提交由 TiaokeBridgeClient 的去重集合挡掉。
         if (pending.Count == 0
             && _options.TiaokeLinkPollSeconds > 0
-            && windows.Count > 0
             && (DateTime.UtcNow - _lastTiaokePollUtc).TotalSeconds >= _options.TiaokeLinkPollSeconds)
         {
             _lastTiaokePollUtc = DateTime.UtcNow;
-            var pollWindow = triggerWindow ?? windows[0];
             try
             {
                 // 新鲜度放宽到「3 个轮询周期」，避免刚好卡在两个轮询之间错过消息。
                 var pollFreshness = Math.Max(_options.MessageBodyFreshSeconds, _options.TiaokeLinkPollSeconds * 3);
-                var pollResult = _messageReader.Read(pollWindow?.ClassName, pollWindow?.Title, pollFreshness);
-                if (pollResult.Message is { } pollMessage)
+                var pollResult = _messageReader.Read(null, null, pollFreshness);
+                var pollMessages = pollResult.Messages.Count > 0
+                    ? pollResult.Messages
+                    : (pollResult.Message is { } latest ? new[] { latest } : Array.Empty<LocalMessage>());
+                foreach (var pollMessage in pollMessages)
                 {
                     _tiaokeBridge.TrySubmit(pollMessage.Content, pollMessage.Sender, pollMessage.Time);
                 }

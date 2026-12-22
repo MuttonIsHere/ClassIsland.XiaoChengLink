@@ -25,10 +25,10 @@ public sealed class TiaokeBridgeClient
     private static readonly TimeSpan MissLogInterval = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan DedupeWindow = TimeSpan.FromMinutes(10);
 
+    private readonly object _dedupeLock = new();
+    private readonly Dictionary<string, DateTime> _recentKeys = new(StringComparer.Ordinal);
     private MethodInfo? _submit;
     private DateTime _lastMissLogUtc = DateTime.MinValue;
-    private string _lastKey = string.Empty;
-    private DateTime _lastKeyUtc = DateTime.MinValue;
 
     /// <summary>
     /// 提交一条消息正文。返回是否成功交给调课插件。
@@ -43,12 +43,18 @@ public sealed class TiaokeBridgeClient
             return false;
         }
 
-        // 同一条数据库记录可能被多次读到：用「时间 + 发送人 + 正文」做去重键，
-        // 保证老师真的重复发同样的话（不同时间）仍能被处理。
+        // 同一条数据库记录可能被多次读到（窗口触发 + 30 秒兜底轮询会反复读到同一条）：
+        // 用「时间 + 发送人 + 正文」做去重键，按集合记录 10 分钟，既不会重复执行，
+        // 也不会因为只记最后一条而把并发的多条通知互相覆盖。
         var key = $"{time}|{sender}|{content.Trim()}";
-        if (key == _lastKey && DateTime.UtcNow - _lastKeyUtc < DedupeWindow)
+        var now = DateTime.UtcNow;
+        lock (_dedupeLock)
         {
-            return false;
+            PruneRecentKeys(now);
+            if (_recentKeys.TryGetValue(key, out var sentAt) && now - sentAt < DedupeWindow)
+            {
+                return false;
+            }
         }
 
         if (_submit is null && !TryResolveBridge())
@@ -56,7 +62,7 @@ public sealed class TiaokeBridgeClient
             if (DateTime.UtcNow - _lastMissLogUtc > MissLogInterval)
             {
                 _lastMissLogUtc = DateTime.UtcNow;
-                PluginLog.Info("[调课中枢] 未检测到「QQ 调课同步」插件（QqClassSync），小橙看班调课联动暂不生效。");
+                PluginLog.Info("[调课中枢] 未检测到「不想换课表」插件（QqClassSync），小橙看班调课联动暂不生效。");
             }
 
             return false;
@@ -67,18 +73,59 @@ public sealed class TiaokeBridgeClient
             var result = _submit!.Invoke(null, new object?[] { content, SourceLabel });
             if (result is true)
             {
-                _lastKey = key;
-                _lastKeyUtc = DateTime.UtcNow;
-                PluginLog.Info("[调课中枢] 已把消息正文转发给「QQ 调课同步」，由对方解析并改课表（来源：小橙看班）。");
+                lock (_dedupeLock)
+                {
+                    _recentKeys[key] = DateTime.UtcNow;
+                }
+
+                PluginLog.Info(
+                    $"[调课中枢] 已把消息正文转发给「不想换课表」：sender=「{Truncate(sender, 30)}」" +
+                    $" content=「{Truncate(content, 100)}」（来源：小橙看班）。");
                 return true;
             }
         }
         catch (Exception ex)
         {
-            PluginLog.Warn("[调课中枢] 转发给「QQ 调课同步」失败：" + ex.GetType().Name);
+            PluginLog.Warn("[调课中枢] 转发给「不想换课表」失败：" + ex.GetType().Name);
         }
 
         return false;
+    }
+
+    private void PruneRecentKeys(DateTime now)
+    {
+        if (_recentKeys.Count == 0)
+        {
+            return;
+        }
+
+        List<string>? expired = null;
+        foreach (var pair in _recentKeys)
+        {
+            if (now - pair.Value >= DedupeWindow)
+            {
+                (expired ??= new List<string>()).Add(pair.Key);
+            }
+        }
+
+        if (expired is not null)
+        {
+            foreach (var key in expired)
+            {
+                _recentKeys.Remove(key);
+            }
+        }
+    }
+
+    private static string Truncate(string? text, int maxChars)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return string.Empty;
+        }
+
+        var oneLine = text.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return oneLine.Length <= maxChars ? oneLine : oneLine[..maxChars] + "...";
     }
 
     /// <summary>在已加载程序集里查找桥接类型（找到后缓存 MethodInfo）。</summary>
@@ -120,11 +167,11 @@ public sealed class TiaokeBridgeClient
 
                     if (string.IsNullOrWhiteSpace(version))
                     {
-                        PluginLog.Info("[调课中枢] 已连接「QQ 调课同步」，但对方未声明契约版本（可能是旧版），仍尝试转发。");
+                        PluginLog.Info("[调课中枢] 已连接「不想换课表」，但对方未声明契约版本（可能是旧版），仍尝试转发。");
                     }
                     else
                     {
-                        PluginLog.Info($"[调课中枢] 调课联动已连接「QQ 调课同步」插件（契约版本 {version}）。");
+                        PluginLog.Info($"[调课中枢] 调课联动已连接「不想换课表」插件（契约版本 {version}）。");
                     }
 
                     return true;
@@ -133,7 +180,7 @@ public sealed class TiaokeBridgeClient
         }
         catch (Exception ex)
         {
-            PluginLog.Warn("查找「QQ 调课同步」插件失败：" + ex.GetType().Name);
+            PluginLog.Warn("查找「不想换课表」插件失败：" + ex.GetType().Name);
         }
 
         return false;

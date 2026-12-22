@@ -36,7 +36,11 @@ public sealed class LocalMessage
 /// <summary>正文读取结果：Success 时有 Message；失败时有 Error（用于直接显示在提醒里）。</summary>
 public sealed class MessageReadResult
 {
+    /// <summary>最新一条（用于显示/去重键）。</summary>
     public LocalMessage? Message { get; init; }
+
+    /// <summary>本次新鲜窗口内的全部消息（按时间升序，最多 20 条）；调课联动会逐条转发，避免后一条盖住前一条调课通知。</summary>
+    public IReadOnlyList<LocalMessage> Messages { get; init; } = Array.Empty<LocalMessage>();
 
     public string? Error { get; init; }
 
@@ -108,13 +112,14 @@ public sealed class LocalMessageReader
                 return Fail($"复制 Data.idb 失败：{copyError}");
             }
 
-            var run = RunReader(scriptPath, tempDb, sourceDb, tables);
+            var effectiveFreshSeconds = Math.Max(1, freshnessOverrideSeconds ?? _options.MessageBodyFreshSeconds);
+            var run = RunReader(scriptPath, tempDb, sourceDb, tables, effectiveFreshSeconds);
             if (run.Output is null)
             {
                 return Fail(run.Error ?? "PowerShell 未返回输出");
             }
 
-            var parsed = ParseResult(run.Output, tables, Math.Max(1, freshnessOverrideSeconds ?? _options.MessageBodyFreshSeconds));
+            var parsed = ParseResult(run.Output, tables, effectiveFreshSeconds);
             if (parsed.Success)
             {
                 return parsed;
@@ -312,7 +317,7 @@ public sealed class LocalMessageReader
         }
     }
 
-    private ScriptRunResult RunReader(string scriptPath, string dbPath, string liveDbPath, string tables)
+    private ScriptRunResult RunReader(string scriptPath, string dbPath, string liveDbPath, string tables, int freshSeconds)
     {
         var powershell = Resolve32BitPowerShell();
         if (powershell is null)
@@ -320,7 +325,9 @@ public sealed class LocalMessageReader
             return new ScriptRunResult(null, "未找到 32 位 PowerShell（SysWOW64\\WindowsPowerShell\\v1.0\\powershell.exe）");
         }
 
-        var freshSeconds = Math.Max(1, _options.MessageBodyFreshSeconds);
+        // 注意：这里必须用调用方给的覆盖值（兜底轮询会比配置值更宽），
+        // 否则脚本只认 30 秒，轮询刚好卡在边界时会把老师的通知漏掉。
+        freshSeconds = Math.Max(1, freshSeconds);
         var arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{scriptPath}\" " +
                         $"-DbPath \"{dbPath}\" -FreshSeconds {freshSeconds} " +
                         $"-LiveDbPath \"{liveDbPath}\"";
@@ -459,20 +466,52 @@ public sealed class LocalMessageReader
                 return new MessageReadResult { Error = friendly };
             }
 
-            var message = new LocalMessage
+            var messages = new List<LocalMessage>();
+            if (root.TryGetProperty("messages", out var list) && list.ValueKind == JsonValueKind.Array)
             {
-                Table = GetString(root, "table"),
-                Sender = GetString(root, "sender"),
-                Content = GetString(root, "content"),
-                Time = GetString(root, "time"),
-            };
+                foreach (var item in list.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
 
-            if (string.IsNullOrWhiteSpace(message.Content))
-            {
-                return new MessageReadResult { Error = "脚本返回的正文为空" };
+                    var parsedItem = new LocalMessage
+                    {
+                        Table = GetString(item, "table"),
+                        Sender = GetString(item, "sender"),
+                        Content = GetString(item, "content"),
+                        Time = GetString(item, "time"),
+                    };
+                    if (!string.IsNullOrWhiteSpace(parsedItem.Content))
+                    {
+                        messages.Add(parsedItem);
+                    }
+                }
             }
 
-            return new MessageReadResult { Message = message };
+            if (messages.Count == 0)
+            {
+                var single = new LocalMessage
+                {
+                    Table = GetString(root, "table"),
+                    Sender = GetString(root, "sender"),
+                    Content = GetString(root, "content"),
+                    Time = GetString(root, "time"),
+                };
+                if (string.IsNullOrWhiteSpace(single.Content))
+                {
+                    return new MessageReadResult { Error = "脚本返回的正文为空" };
+                }
+
+                messages.Add(single);
+            }
+
+            return new MessageReadResult
+            {
+                Message = messages[^1],
+                Messages = messages,
+            };
         }
         catch (Exception ex)
         {
